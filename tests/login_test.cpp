@@ -15,13 +15,22 @@
 #include <gtest/gtest.h>
 #include <openssl/bn.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
 
+#include <arpa/inet.h>
+#include <array>
 #include <atomic>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <mutex>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <thread>
+#include <unistd.h>
 
 namespace {
 
@@ -472,6 +481,115 @@ TEST(Login, ManyAtOnce) {
   EXPECT_EQ(good, 48);
 }
 
+/// A provider behind TLS, with a certificate that it has signed itself. One request for each connection.
+class SecureProvider {
+public:
+  SecureProvider() : key_(EVP_EC_gen("P-256")), x509_(X509_new()), ctx_(SSL_CTX_new(TLS_server_method())) {
+    X509_set_version(x509_, 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(x509_), 1);
+    X509_gmtime_adj(X509_getm_notBefore(x509_), -7200);
+    X509_gmtime_adj(X509_getm_notAfter(x509_), 7200);
+    X509_set_pubkey(x509_, key_);
+    X509_NAME *name = X509_NAME_new();
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char *>("provider"), -1, -1, 0);
+    X509_set_subject_name(x509_, name);
+    X509_set_issuer_name(x509_, name);
+    X509_NAME_free(name);
+    X509_EXTENSION *e = X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, "IP:127.0.0.1");
+    X509_add_ext(x509_, e, -1);
+    X509_EXTENSION_free(e);
+    X509_sign(x509_, key_, EVP_sha256());
+    SSL_CTX_use_certificate(ctx_, x509_);
+    SSL_CTX_use_PrivateKey(ctx_, key_);
+    ca_file = (std::filesystem::temp_directory_path() / ("qbuem_auth_ca_" + std::to_string(::getpid()) + ".pem")).string();
+    FILE *f = std::fopen(ca_file.c_str(), "w");
+    PEM_write_X509(f, x509_);
+    std::fclose(f);
+
+    listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in a{};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    EXPECT_EQ(::bind(listener_, reinterpret_cast<sockaddr *>(&a), sizeof(a)), 0);
+    EXPECT_EQ(::listen(listener_, 8), 0);
+    socklen_t size = sizeof(a);
+    (void)::getsockname(listener_, reinterpret_cast<sockaddr *>(&a), &size);
+    base = "https://127.0.0.1:" + std::to_string(ntohs(a.sin_port));
+    thread_ = std::thread([this] { serve(); });
+  }
+  SecureProvider(const SecureProvider &) = delete;
+  SecureProvider &operator=(const SecureProvider &) = delete;
+  ~SecureProvider() {
+    ::shutdown(listener_, SHUT_RDWR);
+    ::close(listener_);
+    thread_.join();
+    SSL_CTX_free(ctx_);
+    X509_free(x509_);
+    EVP_PKEY_free(key_);
+    std::filesystem::remove(ca_file);
+  }
+  std::string base;
+  std::string ca_file;
+  std::atomic<int> requests = 0;
+
+private:
+  void serve() {
+    while (true) {
+      const int fd = ::accept(listener_, nullptr, nullptr);
+      if (fd < 0) return;
+      const timeval limit{.tv_sec = 5, .tv_usec = 0};
+      ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit));
+      SSL *ssl = SSL_new(ctx_);
+      SSL_set_fd(ssl, fd);
+      std::string in;
+      std::array<char, 4096> b{};
+      if (SSL_accept(ssl) == 1) {
+        for (int n = 0; !in.contains("\r\n\r\n") && (n = SSL_read(ssl, b.data(), b.size())) > 0;) in.append(b.data(), static_cast<size_t>(n));
+        if (!in.empty()) {
+          ++requests;
+          const std::string body = in.starts_with("POST /token ") ? R"({"access_token":"t"})" : R"({"sub":"secure"})";
+          const std::string out = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+          SSL_write(ssl, out.data(), static_cast<int>(out.size()));
+          SSL_shutdown(ssl);
+        }
+      }
+      SSL_free(ssl);
+      ::close(fd);
+    }
+  }
+  EVP_PKEY *key_;
+  X509 *x509_;
+  SSL_CTX *ctx_;
+  int listener_ = -1;
+  std::thread thread_;
+};
+
+TEST(Login, SecretsGoOnlyToWhomTheCertificateBelongs) {
+  SecureProvider p;
+  const auto log_in = [&](const std::string &ca_file) {
+    const auto login = oauth::Login::create(oauth::oidc("fake", p.base + "/authorize", p.base + "/token", p.base + "/user"),
+                                            {.client_id = "a", .client_secret = "b", .redirect_uri = "http://localhost/cb"}, kSecret, {.ca_file = ca_file});
+    EXPECT_TRUE(login);
+    Server s;
+    s.app.get("/login", [&login](const Request &, Response &res) { login->begin(res); });
+    s.app.get("/cb", [&login](const Request &req, Response &res) -> Task<void> {
+      return [](const oauth::Login *l, const Request &q, Response &r) -> Task<void> {
+        const auto who = co_await l->finish(q, r);
+        r.body(who ? who->user.provider_id : "no: " + who.error().message());
+      }(&*login, req, res);
+    });
+    s.start();
+    Browser b;
+    const Page out = b.get(s.base + "/login");
+    return b.get(s.base + "/cb?code=x&state=" + url_encode(field(out.location, "state"))).body;
+  };
+  EXPECT_EQ(log_in(p.ca_file), "secure");
+  EXPECT_EQ(p.requests, 2);
+  const std::string body = log_in(""); // the CAs of the system do not know it
+  EXPECT_TRUE(body.starts_with("no: ")) << body;
+  EXPECT_EQ(p.requests, 2); // nothing was sent
+}
+
 TEST(Login, WhatCannotBe) {
   const oauth::Client good{.client_id = "a", .client_secret = "b", .redirect_uri = "https://shop.example.com/cb"};
   const auto error = [&](oauth::Provider p, oauth::Client c, const std::string &secret = kSecret) {
@@ -713,6 +831,20 @@ TEST_F(IdTokensTest, ManyAtOnceAskOnce) {
   for (auto &t : all) t.join();
   EXPECT_EQ(good, 8);
   EXPECT_EQ(p.count("/keys"), 1);
+}
+
+TEST_F(IdTokensTest, ManyAtOnceFailOnce) {
+  ASSERT_TRUE(tokens);
+  p.body("/keys", "{}", 500);
+  p.delay_ms = 300;
+  const std::string token = key.sign(payload());
+  std::vector<std::thread> all;
+  std::atomic<int> failed = 0;
+  const auto start = std::chrono::steady_clock::now();
+  for (int i = 0; i < 8; ++i) all.emplace_back([&] { failed += check(token).error() == AuthError::BadResponse ? 1 : 0; });
+  for (auto &t : all) t.join();
+  EXPECT_EQ(failed, 8);
+  EXPECT_LT(std::chrono::steady_clock::now() - start, 1500ms); // not one after the other, which takes 2.4 s
 }
 
 TEST(IdTokens, WhatCannotBe) {

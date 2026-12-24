@@ -30,13 +30,15 @@ IdTokenIssuer kakao_id_tokens(std::string client_id) {
 struct IdTokens::State {
   explicit State(IdTokenIssuer i) : issuer(std::move(i)) { verifier.require_expiry().leeway(std::chrono::seconds(60)); }
 
-  enum class Next : uint8_t { Check, Ask, Wait };
+  enum class Next : uint8_t { Check, Ask, Wait, Fail };
   /// What to do with a token whose key has this name. Whoever gets `Ask` does it for all.
-  Next next_for(const std::string &kid) {
+  /// @param since When it has come: if asking fails after that, it fails too, and does not begin again.
+  Next next_for(const std::string &kid, Clock::time_point since) {
     const std::scoped_lock lock(mutex);
     const auto now = Clock::now();
     const bool is_known = std::ranges::contains(names, kid);
     if (is_asking) return is_known ? Next::Check : Next::Wait;
+    if (!has_keys && failure && failed_at >= since) return Next::Fail;
     if (has_keys && is_known && now - got_at <= kKeysAreNew) return Next::Check;
     if (has_keys && now - asked_at < kBetweenRequests) return Next::Check;
     is_asking = true;
@@ -51,6 +53,8 @@ struct IdTokens::State {
   std::vector<std::string> names; ///< Of the keys.
   bool has_keys = false;
   bool is_asking = false;
+  std::error_code failure; ///< Of the last attempt.
+  Clock::time_point failed_at;
   Clock::time_point asked_at;
   Clock::time_point got_at;
 };
@@ -73,10 +77,15 @@ Task<Result<UserInfo>> IdTokens::check(std::string token, std::string nonce) con
   const auto header = parts ? crypto::read_jwt_header(parts->header) : std::nullopt;
   if (!header || header->alg != "RS256") co_return fail(AuthError::InvalidToken, "not signed with RS256");
 
-  auto next = s->next_for(header->kid);
+  const auto since = Clock::now();
+  auto next = s->next_for(header->kid, since);
   while (next == State::Next::Wait) { // ends: asking has a time limit
     co_await sleep(5);
-    next = s->next_for(header->kid);
+    next = s->next_for(header->kid, since);
+  }
+  if (next == State::Next::Fail) {
+    const std::scoped_lock lock(s->mutex);
+    co_return fail(s->failure, s->issuer.keys_url + ": " + s->failure.message());
   }
   if (next == State::Next::Ask) {
     struct Asking {
@@ -94,8 +103,10 @@ Task<Result<UserInfo>> IdTokens::check(std::string token, std::string nonce) con
     const auto keys = r && r->ok() ? middleware::parse_jwks(r->body()) : std::vector<middleware::JwkRsaKey>{};
     if (keys.empty()) {
       const std::scoped_lock lock(s->mutex);
+      s->failure = r ? make_error_code(AuthError::BadResponse) : r.error();
+      s->failed_at = Clock::now();
       // The old ones are good for a while if the provider cannot be reached.
-      if (!s->has_keys) co_return fail(r ? make_error_code(AuthError::BadResponse) : r.error(), s->issuer.keys_url + ": " + (r ? "no keys" : r.error().message()));
+      if (!s->has_keys) co_return fail(s->failure, s->issuer.keys_url + ": " + s->failure.message());
     } else {
       s->verifier.set_keys(keys);
       const std::scoped_lock lock(s->mutex);
