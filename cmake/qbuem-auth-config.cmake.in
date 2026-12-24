@@ -1,0 +1,16 @@
+@PACKAGE_INIT@
+
+# find_package(qbuem-auth REQUIRED COMPONENTS login)  and link to qbuem-auth::login
+#
+# Components: tokens, login, and auth for both.
+
+include(CMakeFindDependencyMacro)
+find_dependency(qbuem-stack 3)
+include("${CMAKE_CURRENT_LIST_DIR}/qbuem-auth-targets.cmake")
+
+foreach(_component IN LISTS qbuem-auth_FIND_COMPONENTS)
+    if(TARGET qbuem-auth::${_component})
+        set(qbuem-auth_${_component}_FOUND TRUE)
+    endif()
+endforeach()
+check_required_components(qbuem-auth)

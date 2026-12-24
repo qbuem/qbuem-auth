@@ -2,48 +2,109 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ['**']
+    tags-ignore: ['v*']
   pull_request:
-    branches: ["main"]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
 
 env:
-  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
+  STACK_REF: v3.0.0 # of qbuem-stack
 
-# Build the header-only library's network-independent unit tests and run them,
-# both in a normal build and under AddressSanitizer + UndefinedBehaviorSanitizer.
-# qbuem-stack is pulled via FetchContent and uses C++23 <expected>, so the build
-# uses GCC 13 (ubuntu-24.04 default) — clang+libstdc++ on the runner lacks it.
-# liburing-dev + libssl-dev are the only system dependencies.
 jobs:
+  # ── Whole logins against a provider of our own, warnings are errors ────────
   test:
-    name: ${{ matrix.label }}
-    runs-on: ubuntu-24.04
+    name: Test / ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { label: "GCC 13",            flags: "" }
-          - { label: "GCC 13 · ASan+UBSan", flags: "-fsanitize=address,undefined -fno-omit-frame-pointer -g" }
+          - { name: linux-x86_64 GCC 13,   os: ubuntu-24.04,     cxx: g++-13 }
+          - { name: linux-x86_64 Clang 18, os: ubuntu-24.04,     cxx: clang++-18, flags: "-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" }
+          - { name: linux-aarch64 GCC 14,  os: ubuntu-24.04-arm, cxx: g++-14 }
+          - { name: "ASan + UBSan, leaks", os: ubuntu-24.04-arm, cxx: g++-14, sanitize: asan }
+          - { name: TSan,                  os: ubuntu-24.04-arm, cxx: g++-14, sanitize: tsan }
+    env:
+      CXX: ${{ matrix.cxx }}
+      CXXFLAGS: ${{ matrix.flags }}
+      ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=0
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      TSAN_OPTIONS: halt_on_error=1
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - name: Install packages
+        run: sudo apt-get update -q && sudo apt-get install -y ${CXX/clang++/clang} liburing-dev libssl-dev ninja-build
+      - name: TSan needs its shadow memory at a fixed place
+        if: matrix.sanitize == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - name: Every header compiles on its own
+        if: ${{ !matrix.sanitize }}
+        run: STACK=_stack tool/check_headers.sh $CXXFLAGS
+      - name: Every example in the documentation compiles
+        if: ${{ !matrix.sanitize }}
+        run: STACK=_stack tool/check_docs.py
+      - run: >
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_AUTH_WERROR=ON
+          -DQBUEM_AUTH_SANITIZE=${{ matrix.sanitize }} -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
+      - run: cmake --build build --parallel 2
+      - name: Test with epoll
+        run: QBUEM_TEST_REACTOR=epoll ctest --test-dir build --output-on-failure --timeout 900
+      - name: Test with io_uring
+        run: QBUEM_TEST_REACTOR=io_uring ctest --test-dir build --output-on-failure --timeout 900
+      - name: Install it and use it, static and shared
+        if: ${{ !matrix.sanitize }}
+        run: |
+          STACK=_stack tool/test_package.sh -G Ninja
+          STACK=_stack tool/test_package.sh -G Ninja -DBUILD_SHARED_LIBS=ON
 
-      - name: Install dependencies
-        run: sudo apt-get update -q && sudo apt-get install -y liburing-dev libssl-dev
+  macos:
+    name: Test / macos-arm64
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - uses: maxim-lobanov/setup-xcode@v1
+        with: { xcode-version: latest-stable }
+      - run: brew install -q ninja openssl@3
+      - run: >
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DQBUEM_AUTH_WERROR=ON
+          -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure --timeout 300
 
-      - name: Configure
-        run: >
-          cmake -B build
-          -DQBUEM_AUTH_BUILD_TESTS=ON
-          -DCMAKE_BUILD_TYPE=Debug
-          -DCMAKE_CXX_COMPILER=g++
-          -DCMAKE_CXX_FLAGS="${{ matrix.flags }}"
+  fuzz:
+    name: Fuzz
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-18
+      # Without this, Clang 18 gets no std::expected from the library of GCC.
+      - run: CXXFLAGS="-D__cpp_concepts=202002L -Wno-builtin-macro-redefined" CXX=clang++-18 STACK=_stack TIME=60 JOBS=4 fuzz/run_fuzz.sh
 
-      - name: Build
-        run: cmake --build build -j3
-
-      - name: Test
-        working-directory: build
-        env:
-          ASAN_OPTIONS: halt_on_error=1:abort_on_error=1:detect_leaks=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1:abort_on_error=1
-        run: ctest --output-on-failure
+  analyze:
+    name: clang-tidy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with: { repository: qbuem/qbuem-stack, ref: "${{ env.STACK_REF }}", path: _stack }
+      - run: sudo apt-get update -q && sudo apt-get install -y clang-tidy-18 clang-tools-18 liburing-dev libssl-dev
+      - run: >
+          cmake -B build -DCMAKE_CXX_COMPILER=g++ -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DQBUEM_AUTH_BUILD_TESTS=OFF
+          -DQBUEM_AUTH_BUILD_BENCH=OFF -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK="$PWD/_stack"
+      - run: run-clang-tidy-18 -quiet -p build -j"$(nproc)" "$PWD/src/.*"
