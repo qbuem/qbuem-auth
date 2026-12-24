@@ -1,0 +1,2 @@
+add_executable(qbuem_auth_bench_tokens bench_tokens.cpp)
+target_link_libraries(qbuem_auth_bench_tokens PRIVATE qbuem-auth::tokens)

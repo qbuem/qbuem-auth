@@ -1,324 +1,132 @@
 # qbuem-auth
 
-C++23 authentication library built on qbuem-stack.
-HS256 JWT, OpenSSL HTTPS client (async wrapper), and OAuth2 for Google / GitHub / Discord / Microsoft / Facebook / Naver / Kakao.
+Logins for web servers on [qbuem-stack](https://github.com/qbuem/qbuem-stack), in C++23: "Log in with Google" and
+others, tokens for your own users, and ID tokens from apps. Nothing blocks the thread that calls it.
 
-## Components
+<!-- cpp-all:
+struct Db { Task<std::string> user(const auth::UserInfo &); };
+-->
+```cpp
+#include <qbuem/auth/oauth.hpp>
+#include <qbuem/auth/session.hpp>
+#include <qbuem/qbuem_stack.hpp>
 
-| File | Description |
-|------|-------------|
-| `src/auth/jwt.hpp` | HS256 JWT creation and verification (qbuem::crypto only, no OpenSSL) |
-| `src/auth/https_client.hpp` | Lightweight HTTPS client (OpenSSL BIO + eventfd async wrapper) |
-| `src/auth/oauth.hpp` | Google / GitHub / Discord / Microsoft / Facebook / Naver / Kakao OAuth2 providers |
+using namespace qbuem;
+using namespace qbuem::auth;
 
-## Build Dependencies
+int main() {
+  const std::string secret = std::getenv("AUTH_SECRET");       // openssl rand -hex 32
+  auto tokens = std::make_shared<Tokens>(Tokens::create(secret, {.access_lifetime = std::chrono::hours(12)}).value());
+  auto google = oauth::Login::create(oauth::google(), oauth::Client::from_env("google"), secret).value();
 
-| Dependency | Management | Purpose |
-|------------|-----------|---------|
-| qbuem-stack | `FetchContent` (GIT) | Interfaces, Reactor, Task, crypto |
-| OpenSSL | `find_package(OpenSSL REQUIRED)` | HTTPS TLS only |
+  App app;
+  google.mount(app, "/auth/google", [tokens](Result<oauth::LoggedIn> who, const Request &, Response &res) -> Task<void> {
+    if (!who) {
+      std::cerr << who.error().message() << ' ' << last_error() << '\n';
+      res.status(401).body("That did not work. Please try again.");
+      co_return;
+    }
+    // Your database: look for provider and provider_id, not for the email address.
+    const std::string id = who->user.provider + ':' + who->user.provider_id;
+    begin_session(res, *tokens, {.sub = id, .name = who->user.name});
+    res.status(303).header("Location", who->return_to.empty() ? "/account" : who->return_to);
+  });
 
-> JWT is implemented using `qbuem::crypto` (HMAC-SHA256 + Base64url) only — no OpenSSL required.
-> OpenSSL is used exclusively for outbound OAuth HTTPS requests (`https_client.hpp`).
+  app.use("/account", session_auth(tokens));                   // others get 401
+  app.get("/account", [](const Request &req, Response &res) { res.body(req.attribute("X-Auth-Sub")); });
+  app.post("/logout", [](const Request &, Response &res) { end_session(res); });
+  return app.listen(8080) ? 0 : 1;
+}
+```
 
-## Usage (FetchContent)
+`/auth/google/login?return_to=/account` begins, and `/auth/google/callback` is the address to register at Google.
+
+| Component | Header | What for |
+|---|---|---|
+| `qbuem-auth::tokens` | [`tokens.hpp`](include/qbuem/auth/tokens.hpp) | makes and checks JSON Web Tokens (HS256) |
+| | [`session.hpp`](include/qbuem/auth/session.hpp) | the same in a cookie, for browsers |
+| `qbuem-auth::login` | [`oauth.hpp`](include/qbuem/auth/oauth.hpp) | logins with other providers. Needs OpenSSL |
+| | [`id_tokens.hpp`](include/qbuem/auth/id_tokens.hpp) | checks tokens that apps get from Google, Apple or Kakao. Needs OpenSSL |
+
+`qbuem-auth::auth` is all of it. Each header begins with the documentation of what is in it.
+
+## Providers
+
+| | Has PKCE | Says whether the email address is verified |
+|---|---|---|
+| `google()`, `discord()` | yes | yes |
+| `github()` | yes | yes, with a second request |
+| `microsoft(tenant)`, `facebook()` | yes | no: `email_verified` is always false |
+| `naver()` | no | no |
+| `kakao()` | no | yes |
+| `oidc(name, ...)` | yes | if the provider says so |
+
+**They were tested against a provider of our own that sends what their documentation says, not against the real ones:**
+that takes an account and an application at each. Log in once with each that you use before you rely on it.
+
+## When to use it, and when not
+
+**Good for** a server on qbuem-stack that has its own users and lets them come in with another account.
+
+**Take something else if**
+
+- you want to be a provider yourself, or need passwords, a second factor, passkeys or SAML: none of it is here. Keycloak,
+  Authentik or Zitadel do that, and `oidc()` or an `Rs256JwtVerifier` of qbuem-stack goes with them;
+- your tokens have to be checked by somebody who must not be able to make them: that takes a signature with two keys,
+  such as RS256 or ES256, and tokens here are made with HS256 only;
+- a logout has to work at once everywhere: then keep sessions in a database or in Redis, and only their number in the cookie;
+- your server does not use qbuem-stack: [jwt-cpp](https://github.com/Thalhammer/jwt-cpp) and
+  [libjwt](https://github.com/benmcollins/libjwt) stand alone, and know more algorithms.
+
+## How fast
+
+µs, the median; each is the mean of 100 calls. Linux arm64 in a virtual machine on an Apple M-series, GCC 14 `-O3`,
+one thread, the same ten claims. The three run in the same program, twice; both runs were within 3 %.
+
+| | qbuem-auth | libjwt 1.17 | jwt-cpp 0.7.3 | Allocations |
+|---|---|---|---|---|
+| make a token, HS256 | **0.82** | 5.2 | 6.8 | 2 / 77 / 94 |
+| check a token, HS256 | **1.11** | 6.6 | 6.6 | 2 / 95 / 91 |
+| check a token, RS256 (qbuem-stack) | 22.0 | | **20.0** | 1 / – / 75 |
+
+RS256 is slower here: jwt-cpp uses OpenSSL, whose arithmetic is written in assembler. In front of it, a
+`CachingTokenVerifier` helps if the same tokens come again.
+
+A login takes as long as the provider needs for two or three requests. Connections to it are kept.
+Not measured: x86-64, and logins with real providers. `bench/` has the program for the first two rows of this library.
+
+## What to know about security
+
+- **The secret.** At least 32 random bytes, or `create()` refuses. It is the same for all servers. To change it, pass the
+  old one as `old_secrets` until its tokens have expired.
+- **A token is good until it expires.** There is no list of them, so nothing can be withdrawn at once.
+  Refresh tokens have an `id`, for a list of your own: see [`tokens.hpp`](include/qbuem/auth/tokens.hpp).
+- **Accounts.** Whoever has an address at one provider need not be the one who has it at another. Never join two accounts by an
+  address unless `email_verified` is true for both.
+- **Other sites.** `session_auth()` refuses what they make a browser send, for all methods but GET, HEAD and OPTIONS. So a
+  GET must not change anything.
+- **Logins** belong to the browser that has begun (`state` in an encrypted cookie), last for ten minutes, use PKCE where the provider
+  has it, and go back only to paths of the same server. Secrets go only over TLS, and never to where a redirect leads.
+  A cookie that somebody copies within the ten minutes works a second time; the code of the provider does not.
+- `last_error()` is for the log, not for users.
+
+## In your project
 
 ```cmake
-FetchContent_Declare(
-    qbuem_auth
-    GIT_REPOSITORY https://github.com/qbuem/qbuem-auth.git
-    GIT_TAG        main
-)
+include(FetchContent)
+FetchContent_Declare(qbuem_auth GIT_REPOSITORY https://github.com/qbuem/qbuem-auth.git GIT_TAG v2.0.0)
 FetchContent_MakeAvailable(qbuem_auth)
-
-target_link_libraries(your_target PRIVATE qbuem-auth::auth)
+target_link_libraries(app PRIVATE qbuem-auth::auth qbuem-stack::qbuem)
 ```
 
----
+or, after `cmake --install`, `find_package(qbuem-auth 2 REQUIRED)`. It takes the qbuem-stack 3 that is there already, or fetches it.
+Without OpenSSL there is `qbuem-auth::tokens`: `-DQBUEM_AUTH_LOGIN=OFF`. Linux and macOS; GCC 13 or later, Clang 18
+or later, Apple Clang 17 or later.
 
-## JWT (`src/auth/jwt.hpp`)
+## Tests
 
-RFC 7519 HS256 JWT creation and verification. Uses only the `qbuem::crypto` module.
+The tests go through whole logins: a browser with cookies, a server, and a provider that refuses, is slow, is gone, redirects or
+sends nonsense. They run with epoll, io_uring and kqueue, with ASan and UBSan, and with TSan. What anybody can send,
+tokens, cookies and the answers of providers, is fuzzed as well.
 
-### Claims Structure
-
-```cpp
-struct Claims {
-    int64_t     sub;        // User DB ID
-    std::string provider;   // "google" | "naver" | "kakao"
-    std::string email;
-    std::string name;
-    int64_t     iat;        // Issued-at (Unix seconds)
-    int64_t     exp;        // Expiry (Unix seconds)
-    TokenType   type;       // TokenType::Access | TokenType::Refresh
-};
-```
-
-### TTL Constants
-
-| Constant | Value |
-|----------|-------|
-| `kAccessTokenTTL`  | 24 hours |
-| `kRefreshTokenTTL` | 30 days |
-
-### Secret Key Management
-
-If the environment variable `JWT_SECRET` (≤ 32 bytes) is set it is used as the signing key; otherwise a 32-byte key is auto-generated via CSPRNG at process startup.
-
-### API
-
-```cpp
-#include "auth/jwt.hpp"
-using namespace qbuem_routine;
-
-// Issue access token (TTL: 24h)
-std::string access_token = jwt::encode(claims);
-
-// Issue refresh token (TTL: 30d)
-std::string refresh_token = jwt::encode_refresh(claims);
-
-// Verify access token + extract Claims (returns nullopt on expiry/signature/type mismatch)
-std::optional<jwt::Claims> c = jwt::decode(token);
-
-// Verify refresh token
-std::optional<jwt::Claims> c = jwt::decode(token, jwt::TokenType::Refresh);
-
-// Extract Bearer token from Authorization header
-std::optional<std::string_view> t = jwt::extract_bearer(auth_header);
-```
-
-### Token Refresh Flow
-
-```cpp
-auto rc = jwt::decode(refresh_token, jwt::TokenType::Refresh);
-if (!rc) { /* expired or tampered → request re-login */ }
-std::string new_access = jwt::encode(*rc);
-```
-
-### Internal Implementation
-
-```
-token = base64url({"alg":"HS256","typ":"JWT"})
-      . base64url(payload_json)
-      . base64url(HMAC-SHA256(header.payload, secret))
-```
-
-- Signature verification: `qbuem::crypto::constant_time_equal()` (timing-safe)
-- Payload includes `"type":"access"|"refresh"` field — type mismatch is rejected in `decode()`
-- Base64url: no padding (`false`)
-
----
-
-## HTTPS Client (`src/auth/https_client.hpp`)
-
-Lightweight HTTPS client for low-frequency outbound requests such as OAuth token exchanges.
-
-### Async Implementation Pattern
-
-```
-co_await https::post(url, body)
-  │
-  ├─ create eventfd
-  ├─ std::thread::detach()  → OpenSSL BIO blocking I/O (Reactor thread non-blocking)
-  │     └─ on complete: eventfd write(1)
-  └─ EventFdAwaiter
-        ├─ Reactor::register_event(efd, Read, ...)
-        └─ completion event → Reactor::post(coroutine.resume())
-```
-
-Blocking OpenSSL calls run in a separate thread; completion is signalled to the Reactor via eventfd to resume the coroutine. The Reactor thread is never blocked.
-
-### TLS Configuration
-
-- `SSL_CTX_set_default_verify_paths()` — system CA bundle
-- `SSL_VERIFY_PEER` — certificate verification enabled
-- SNI support (`SSL_set_tlsext_host_name`)
-- HTTP/1.1, `Connection: close`
-- `ssl_init()` — thread-safe one-time initialization via `std::call_once`
-
-### Response Struct
-
-```cpp
-struct Response {
-    int         status = 0;
-    std::string body;
-    bool ok() const noexcept { return status >= 200 && status < 300; }
-};
-```
-
-### API
-
-```cpp
-#include "auth/https_client.hpp"
-using namespace qbuem_routine;
-
-// POST (default Content-Type: application/x-www-form-urlencoded)
-auto resp = co_await https::post(url, body);
-auto resp = co_await https::post(url, body, "application/json");
-
-// POST with extra headers
-auto resp = co_await https::post(url, body,
-    "application/x-www-form-urlencoded",
-    "Authorization: Bearer token\r\n");
-
-// GET
-auto resp = co_await https::get(url);
-
-// GET with extra headers
-auto resp = co_await https::get(url, "Authorization: Bearer token\r\n");
-
-if (resp.ok()) { /* resp.body ... */ }
-```
-
-### URL Parsing
-
-Automatically parses `https://host[:port]/path?query` format. Default port: 443 (http: 80).
-
-### Extra Headers Format
-
-The `extra_headers` parameter is a concatenated string of headers, each terminated with `\r\n`:
-
-```cpp
-"Authorization: Bearer abc123\r\n"
-"X-Custom-Header: value\r\n"
-```
-
----
-
-## OAuth2 (`src/auth/oauth.hpp`)
-
-Google, Naver, Kakao, GitHub, Discord, Microsoft, and Facebook OAuth2 provider integrations.
-
-### Auth Flow
-
-```
-1. GET /auth/{provider}/login
-   └─ state = state_store::issue()
-   └─ Provider::authorize_url(state)  →  302 redirect to provider
-
-2. GET /auth/{provider}/callback?code=...&state=...
-   ├─ Provider::exchange(code, state)
-   │    ├─ state_store::verify_and_consume(state)  →  CSRF check (nullopt on failure)
-   │    ├─ co_await https::post(token_endpoint, body)  →  access_token
-   │    └─ co_await https::get(userinfo_endpoint, "Authorization: Bearer ...")  →  UserInfo
-   └─  jwt::encode(Claims{...})  →  access token
-       jwt::encode_refresh(Claims{...})  →  refresh token
-```
-
-### UserInfo Struct
-
-```cpp
-struct UserInfo {
-    std::string provider;     // "google" | "naver" | "kakao" | ...
-    std::string provider_id;  // Provider-scoped unique ID
-    std::string email;
-    std::string name;
-    std::string avatar_url;
-};
-```
-
-### Provider Endpoints
-
-| Provider | Auth URL | Token Endpoint | Userinfo |
-|----------|---------|----------------|---------|
-| Google | accounts.google.com/o/oauth2/v2/auth | oauth2.googleapis.com/token | googleapis.com/oauth2/v3/userinfo |
-| Naver | nid.naver.com/oauth2.0/authorize | nid.naver.com/oauth2.0/token | openapi.naver.com/v1/nid/me |
-| Kakao | kauth.kakao.com/oauth/authorize | kauth.kakao.com/oauth/token | kapi.kakao.com/v2/user/me |
-| GitHub | github.com/login/oauth/authorize | github.com/login/oauth/access_token | api.github.com/user |
-| Discord | discord.com/api/oauth2/authorize | discord.com/api/oauth2/token | discord.com/api/users/@me |
-| Microsoft | login.microsoftonline.com/{tenant}/oauth2/v2.0/authorize | login.microsoftonline.com/{tenant}/oauth2/v2.0/token | graph.microsoft.com/v1.0/me |
-| Facebook | facebook.com/v20.0/dialog/oauth | graph.facebook.com/v20.0/oauth/access_token | graph.facebook.com/v20.0/me |
-
-### CSRF State Management
-
-```cpp
-// Issue state (TTL 10 min, in-memory)
-std::string state = state_store::issue();
-
-// Verify + consume (one-shot) — called automatically inside exchange()
-bool ok = state_store::verify_and_consume(state);
-```
-
-- `qbuem::crypto::csrf_token(128)` — 128-bit CSPRNG URL-safe base64url token
-- Thread-safe via `std::mutex`
-- Expired entries are automatically cleaned up on `issue()`
-- `verify_and_consume()` — verifies and deletes simultaneously (not reusable)
-
-### Provider API
-
-All `exchange()` functions accept a `state` parameter and perform CSRF verification internally.
-
-```cpp
-#include "auth/oauth.hpp"
-using namespace qbuem_routine;
-
-// Generate auth URL
-auto state = oauth::state_store::issue();
-std::string url = oauth::GoogleProvider::authorize_url(state);
-std::string url = oauth::NaverProvider::authorize_url(state);
-std::string url = oauth::KakaoProvider::authorize_url(state);
-std::string url = oauth::GitHubProvider::authorize_url(state);
-std::string url = oauth::DiscordProvider::authorize_url(state);
-std::string url = oauth::MicrosoftProvider::authorize_url(state);
-std::string url = oauth::FacebookProvider::authorize_url(state);
-
-// Exchange code → UserInfo (includes state CSRF verification)
-auto info = co_await oauth::GoogleProvider::exchange(code, state);    // optional<UserInfo>
-auto info = co_await oauth::NaverProvider::exchange(code, state);
-auto info = co_await oauth::KakaoProvider::exchange(code, state);
-auto info = co_await oauth::GitHubProvider::exchange(code, state);
-auto info = co_await oauth::DiscordProvider::exchange(code, state);
-auto info = co_await oauth::MicrosoftProvider::exchange(code, state);
-auto info = co_await oauth::FacebookProvider::exchange(code, state);
-```
-
-### Provider-Specific Notes
-
-| Provider | Notes |
-|----------|-------|
-| **Google** | OIDC (openid+email+profile), userinfo via Authorization header |
-| **Naver** | `state` included in token request (Naver spec), response unwrapped via `json_get_obj("response")` |
-| **Kakao** | `id` field is integer (`"id":1234`), `kakao_account.profile` nested structure |
-| **GitHub** | `User-Agent` header required, `Accept: application/json` on token request, falls back to `/user/emails` for private emails |
-| **Discord** | Avatar URL assembled from `id + avatar_hash`, `global_name` → `username` fallback |
-| **Microsoft** | Tenant-specific URL (`MICROSOFT_TENANT_ID`, default `common`), email from `mail` then `userPrincipalName` |
-| **Facebook** | Token exchange via POST (non-standard), `picture.data.url` nested structure |
-
-All providers pass userinfo API access tokens via `Authorization: Bearer` header, not URL parameters. (Facebook token exchange step is an exception.)
-
-### Environment Variables
-
-```
-GOOGLE_CLIENT_ID,    GOOGLE_CLIENT_SECRET
-NAVER_CLIENT_ID,     NAVER_CLIENT_SECRET
-KAKAO_CLIENT_ID,     KAKAO_CLIENT_SECRET
-GITHUB_CLIENT_ID,    GITHUB_CLIENT_SECRET
-DISCORD_CLIENT_ID,   DISCORD_CLIENT_SECRET
-MICROSOFT_CLIENT_ID, MICROSOFT_CLIENT_SECRET
-MICROSOFT_TENANT_ID  (default: common — multi-tenant)
-FACEBOOK_CLIENT_ID,  FACEBOOK_CLIENT_SECRET
-OAUTH_REDIRECT_BASE  (e.g. https://your-domain.com, default: http://localhost:8080)
-```
-
----
-
-## Build
-
-```bash
-cmake -G Ninja -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_COMPILER=g++-13 \
-      -DCMAKE_CXX_STANDARD=23 \
-      -B build
-cmake --build build
-```
-
-**Requirements**: GCC ≥ 13 / Clang ≥ 17, CMake ≥ 3.20, libssl-dev (OpenSSL)
-
----
-
-## LLM Context Files
-
-| File | Description |
-|------|-------------|
-| `llms.txt` | Core API summary (concise) |
-| `llms_full.txt` | Full source code (detailed) |
+From 1.x: see [CHANGELOG.md](CHANGELOG.md).
