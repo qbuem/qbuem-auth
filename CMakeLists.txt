@@ -34,7 +34,7 @@ option(QBUEM_AUTH_BUILD_BENCH "Build the benchmarks"     ${QBUEM_AUTH_TOP_LEVEL}
 option(QBUEM_AUTH_INSTALL     "Generate install rules"   ${QBUEM_AUTH_TOP_LEVEL})
 option(QBUEM_AUTH_WERROR      "Treat warnings as errors" OFF)
 set(QBUEM_AUTH_SANITIZE "" CACHE STRING "Sanitizers for everything: asan (with UBSan) | tsan")
-set(QBUEM_AUTH_STACK_TAG "v3.0.0" CACHE STRING "qbuem-stack, if it is neither part of the project nor installed")
+set(QBUEM_AUTH_STACK_TAG "v4.0.0" CACHE STRING "qbuem-stack, if it is neither part of the project nor installed")
 
 if(QBUEM_AUTH_SANITIZE STREQUAL "asan")
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
@@ -50,7 +50,7 @@ endif()
 # Part of the project already, installed, or fetched. -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK=<dir>
 # takes one from the disk.
 if(NOT TARGET qbuem-stack::http AND NOT FETCHCONTENT_SOURCE_DIR_QBUEM_STACK)
-    find_package(qbuem-stack 3 QUIET)
+    find_package(qbuem-stack 4 QUIET)
 endif()
 if(NOT TARGET qbuem-stack::http)
     FetchContent_Declare(qbuem_stack
@@ -89,10 +89,13 @@ endfunction()
 
 qbuem_auth_module(tokens)
 if(QBUEM_AUTH_LOGIN)
-    if(NOT TARGET qbuem-stack::tls)
-        message(FATAL_ERROR "[qbuem-auth] Logins need OpenSSL, which qbuem-stack was built without. For tokens only: -DQBUEM_AUTH_LOGIN=OFF")
+    find_package(OpenSSL 3.0 QUIET)
+    if(NOT OPENSSL_FOUND)
+        message(FATAL_ERROR "[qbuem-auth] Logins need OpenSSL 3.0 or later, which was not found. For tokens only: -DQBUEM_AUTH_LOGIN=OFF")
     endif()
-    qbuem_auth_module(login SOURCES src/oauth.cpp src/id_tokens.cpp DEPS qbuem_auth_tokens PRIVATE_DEPS qbuem-stack::tls)
+    qbuem_auth_module(tls DEPS OpenSSL::SSL OpenSSL::Crypto)
+    target_include_directories(qbuem_auth_tls INTERFACE $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/tls/include>)
+    qbuem_auth_module(login SOURCES src/oauth.cpp src/id_tokens.cpp DEPS qbuem_auth_tokens PRIVATE_DEPS qbuem_auth_tls)
 endif()
 
 # Everything there is.
@@ -110,6 +113,9 @@ if(QBUEM_AUTH_INSTALL)
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
     install(DIRECTORY include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    if(QBUEM_AUTH_LOGIN)
+        install(DIRECTORY tls/include/qbuem DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} FILES_MATCHING PATTERN "*.hpp")
+    endif()
     install(FILES LICENSE DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/qbuem-auth)
     install(EXPORT qbuem-auth-targets NAMESPACE qbuem-auth:: DESTINATION ${_package})
     configure_package_config_file(cmake/qbuem-auth-config.cmake.in

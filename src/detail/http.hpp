@@ -4,8 +4,8 @@
 
 #include <qbuem/auth/oauth.hpp>
 
+#include <qbuem/auth/tls.hpp>
 #include <qbuem/http/fetch.hpp>
-#include <qbuem/transport/tls_transport.hpp>
 
 #include <algorithm>
 #include <memory>

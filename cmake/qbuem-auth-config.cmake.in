@@ -2,10 +2,13 @@
 
 # find_package(qbuem-auth REQUIRED COMPONENTS login)  and link to qbuem-auth::login
 #
-# Components: tokens, login, and auth for both.
+# Components: tokens, login, tls, and auth for both.
 
 include(CMakeFindDependencyMacro)
-find_dependency(qbuem-stack 3)
+find_dependency(qbuem-stack 4)
+if(@QBUEM_AUTH_LOGIN@)
+    find_dependency(OpenSSL 3.0) # for qbuem-auth::tls
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/qbuem-auth-targets.cmake")
 
 foreach(_component IN LISTS qbuem-auth_FIND_COMPONENTS)

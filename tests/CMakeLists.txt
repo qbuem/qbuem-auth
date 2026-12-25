@@ -7,6 +7,7 @@ endfunction()
 
 qbuem_auth_test(tokens qbuem-auth::tokens)
 if(TARGET qbuem-auth::login)
-    qbuem_auth_test(login qbuem-auth::login qbuem-stack::qbuem qbuem-stack::tls)
+    qbuem_auth_test(tls qbuem-auth::tls)
+    qbuem_auth_test(login qbuem-auth::login qbuem-stack::qbuem qbuem-auth::tls)
     target_include_directories(qbuem_auth_login_test PRIVATE ${PROJECT_SOURCE_DIR}/src) # the readers too
 endif()
