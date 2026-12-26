@@ -2,7 +2,7 @@
 
 ## 2.0.0
 
-Needs qbuem-stack 3. Everything is new, in the namespace `qbuem::auth`.
+Needs qbuem-stack 4. Everything is new, in the namespace `qbuem::auth`.
 
 ### Why
 
@@ -29,7 +29,7 @@ What 1.x did wrong:
 | `jwt::extract_bearer()` | `qbuem::middleware::bearer_token()`, or `session_auth()` for all of it |
 | `GoogleProvider::authorize_url(state)` and `exchange(code, state)` | `oauth::Login::create(oauth::google(), ...)`, then `mount()`, or `begin()` and `finish()` |
 | `state_store` | nothing: `Login` does it |
-| `https::get()`, `https::post()` | `FetchClient` of qbuem-stack with `tls_connector()` |
+| `https::get()`, `https::post()` | `FetchClient` of qbuem-stack with `tls_connector()` of `qbuem-auth::tls` |
 
 - An access token lives for one hour in place of 24: see `TokenOptions::access_lifetime`.
 - Tokens of 1.x stay good if you pass the SHA-256 of the old secret, its 32 bytes, as one of the `old_secrets`.

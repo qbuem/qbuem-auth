@@ -47,6 +47,7 @@ int main() {
 | | [`session.hpp`](include/qbuem/auth/session.hpp) | the same in a cookie, for browsers |
 | `qbuem-auth::login` | [`oauth.hpp`](include/qbuem/auth/oauth.hpp) | logins with other providers. Needs OpenSSL |
 | | [`id_tokens.hpp`](include/qbuem/auth/id_tokens.hpp) | checks tokens that apps get from Google, Apple or Kakao. Needs OpenSSL |
+| `qbuem-auth::tls` | [`tls.hpp`](tls/include/qbuem/auth/tls.hpp) | TLS for clients, such as `https` for the `FetchClient` of qbuem-stack. Needs OpenSSL |
 
 `qbuem-auth::auth` is all of it. Each header begins with the documentation of what is in it.
 
@@ -119,7 +120,7 @@ FetchContent_MakeAvailable(qbuem_auth)
 target_link_libraries(app PRIVATE qbuem-auth::auth qbuem-stack::qbuem)
 ```
 
-or, after `cmake --install`, `find_package(qbuem-auth 2 REQUIRED)`. It takes the qbuem-stack 3 that is there already, or fetches it.
+or, after `cmake --install`, `find_package(qbuem-auth 2 REQUIRED)`. It takes the qbuem-stack 4 that is there already, or fetches it.
 Without OpenSSL there is `qbuem-auth::tokens`: `-DQBUEM_AUTH_LOGIN=OFF`. Linux and macOS; GCC 13 or later, Clang 18
 or later, Apple Clang 17 or later.
 
