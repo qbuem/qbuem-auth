@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  STACK_REF: v4.0.0 # of qbuem-stack
+  STACK_REF: feature/parallel # of qbuem-stack, v4.2.0 once that is out
 
 jobs:
   # ── Whole logins against a provider of our own, warnings are errors ────────

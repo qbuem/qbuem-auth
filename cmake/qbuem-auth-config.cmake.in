@@ -5,7 +5,7 @@
 # Components: tokens, login, tls, and auth for both.
 
 include(CMakeFindDependencyMacro)
-find_dependency(qbuem-stack 4)
+find_dependency(qbuem-stack 4.2)
 if(@QBUEM_AUTH_LOGIN@)
     find_dependency(OpenSSL 3.0) # for qbuem-auth::tls
 endif()
