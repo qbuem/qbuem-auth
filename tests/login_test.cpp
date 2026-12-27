@@ -668,6 +668,11 @@ TEST(Session, NotForOtherSites) {
   EXPECT_EQ(status(Method::Post, {{"Origin", "https://evil.example"}}), 403);
   EXPECT_EQ(status(Method::Post, {{"Origin", "null"}}), 403);
   EXPECT_EQ(status(Method::Get, {{"Sec-Fetch-Site", "cross-site"}}), 200);
+  // A WebSocket begins with a GET, and can do everything afterwards.
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "websocket"}, {"Sec-Fetch-Site", "same-origin"}, {"Origin", here}}), 200);
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "websocket"}, {"Origin", here}}), 200);
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "WebSocket"}, {"Sec-Fetch-Site", "same-site"}}), 403);
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "websocket"}, {"Origin", "https://evil.example"}}), 403);
   EXPECT_EQ(status(Method::Post, {{"Sec-Fetch-Site", "cross-site"}}, false), 200); // no browser sends this by itself
 }
 
