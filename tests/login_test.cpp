@@ -888,7 +888,9 @@ void at_every_place(Once once, After after) {
 /// Many things one after the other on the same reactor, whose thread keeps its client for the provider.
 class OneThread {
 public:
-  OneThread() : d_(1, kind()), thread_([this] { d_.run(); }) {}
+  OneThread() : d_(1, kind()), thread_([this] { d_.run(); }) {
+    (void)run([]() -> Task<bool> { co_return true; }); // it has begun: run() may throw if there is no memory to begin
+  }
   OneThread(const OneThread &) = delete;
   OneThread &operator=(const OneThread &) = delete;
   ~OneThread() {
