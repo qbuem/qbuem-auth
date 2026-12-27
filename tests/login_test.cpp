@@ -10,6 +10,7 @@
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/http/fetch.hpp>
+#include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/url.hpp>
 
@@ -62,10 +63,10 @@ public:
     app.stop(); // waits for handlers that are slow
     thread_.join();
   }
-  void start() {
-    thread_ = std::thread([this] { EXPECT_TRUE(app.listen(0)); });
+  void start(bool six = false) {
+    thread_ = std::thread([this, six] { EXPECT_TRUE(app.listen(0, six)); });
     while (app.port() == 0) std::this_thread::sleep_for(1ms);
-    base = "http://127.0.0.1:" + std::to_string(app.port());
+    base = (six ? "http://[::1]:" : "http://127.0.0.1:") + std::to_string(app.port());
   }
   App app;
   std::string base;
@@ -82,13 +83,13 @@ public:
     std::string body;
     std::string location;
   };
-  Provider() {
+  explicit Provider(bool six = false) {
     const auto handler = [this](const Request &q, Response &r) -> Task<void> { return answer(this, q, r); };
     for (const char *path : {"/token", "/user", "/emails", "/keys", "/elsewhere"}) {
       server.app.get(path, handler);
       server.app.post(path, handler);
     }
-    server.start();
+    server.start(six);
     set("/token", {.body = R"({"access_token":"the-token","token_type":"Bearer","expires_in":3600,"scope":"email"})", .location = {}});
     set("/user", {.body = R"({"sub":"g-1","email":"ada@example.com","email_verified":true,"name":"\uc5d0\uc774\ub2e4 \"A\"","picture":"https://x/y"})", .location = {}});
   }
@@ -202,7 +203,7 @@ std::string field(std::string_view text, std::string_view name) {
 /// A server whose users can log in with the provider.
 class Shop {
 public:
-  explicit Shop(Provider &p, oauth::Provider kind = {}, oauth::LoginOptions options = {}, std::string secret = kSecret) {
+  explicit Shop(Provider &p, oauth::Provider kind = {}, oauth::LoginOptions options = {}, std::string secret = kSecret, bool six = false) {
     if (kind.name.empty()) kind = oauth::oidc("fake", "", "", "");
     kind.authorize_url = p.server.base + "/authorize";
     kind.token_url = p.server.base + "/token";
@@ -215,7 +216,7 @@ public:
       std::_Exit(3);
     }
     made->mount(server.app, "/auth", [this](Result<oauth::LoggedIn> who, const Request &, Response &res) -> Task<void> { return then(this, std::move(who), res); });
-    server.start();
+    server.start(six);
   }
   Shop(const Shop &) = delete;
   Shop &operator=(const Shop &) = delete;
@@ -295,6 +296,17 @@ TEST(Login, FromTheBeginningToTheEnd) {
   const auto hash = crypto::sha256(std::string_view(verifier));
   EXPECT_EQ(field(shop.sent_to, "code_challenge"), crypto::base64url_encode(std::span<const uint8_t>(hash), false));
   EXPECT_EQ(field(shop.sent_to, "code_challenge_method"), "S256");
+}
+
+bool has_ipv6() { return TcpListener::bind(*SocketAddr::from_ipv6("::1", 0)).has_value(); }
+
+TEST(Login, OverIpv6) {
+  if (!has_ipv6()) GTEST_SKIP() << "no IPv6 here";
+  Provider p(true);
+  Shop shop(p, {}, {}, kSecret, true);
+  Browser b;
+  EXPECT_EQ(shop.log_in(b).status, 200) << shop.error().message() << shop.said();
+  EXPECT_EQ(shop.who().user.provider_id, "g-1");
 }
 
 TEST(Login, OnlyTheBrowserThatHasBegun) {
@@ -642,13 +654,16 @@ TEST(Session, FromLoginToLogout) {
   EXPECT_TRUE(b.cookies.empty());
 }
 
-TEST(Session, NotForOtherSites) {
+class SessionAt : public testing::TestWithParam<bool> {}; // IPv6?
+INSTANTIATE_TEST_SUITE_P(Kinds, SessionAt, testing::Bool());
+TEST_P(SessionAt, NotForOtherSites) {
+  if (GetParam() && !has_ipv6()) GTEST_SKIP() << "no IPv6 here";
   const auto tokens = std::make_shared<Tokens>(Tokens::create(kSecret).value());
   Server s;
   s.app.use(session_auth(tokens));
   s.app.post("/pay", [](const Request &, Response &res) { res.body("paid"); });
   s.app.get("/see", [](const Request &, Response &res) { res.body("seen"); });
-  s.start();
+  s.start(GetParam());
   const std::string token = tokens->issue({.sub = "42", .provider = {}, .email = {}, .name = {}, .id = {}});
   const auto status = [&](Method m, std::vector<std::pair<std::string, std::string>> fields, bool has_cookie = true) {
     return wait_for<int>([&]() -> Task<int> {
