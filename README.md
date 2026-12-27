@@ -120,7 +120,7 @@ FetchContent_MakeAvailable(qbuem_auth)
 target_link_libraries(app PRIVATE qbuem-auth::auth qbuem-stack::qbuem)
 ```
 
-or, after `cmake --install`, `find_package(qbuem-auth 2 REQUIRED)`. It takes the qbuem-stack 4 that is there already, or fetches it.
+or, after `cmake --install`, `find_package(qbuem-auth 2 REQUIRED)`. It takes the qbuem-stack 4.2 or later that is there already, or fetches it.
 Without OpenSSL there is `qbuem-auth::tokens`: `-DQBUEM_AUTH_LOGIN=OFF`. Linux and macOS; GCC 13 or later, Clang 18
 or later, Apple Clang 17 or later.
 
