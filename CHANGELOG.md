@@ -1,5 +1,10 @@
 # Changes
 
+## 2.0.1 (not released)
+
+- `Tokens::verify()` ended the program if there was no memory. Now it says that the token is not valid.
+- If memory ran out while the first request of a thread to a provider was made, all later ones of that thread failed: it kept a client without TLS.
+
 ## 2.0.0
 
 Needs qbuem-stack 4. Everything is new, in the namespace `qbuem::auth`.

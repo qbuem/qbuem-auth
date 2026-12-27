@@ -5,6 +5,7 @@
 #include <qbuem/auth/tokens.hpp>
 
 #include "detail/readers.hpp"
+#include "no_memory.hpp"
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
@@ -853,6 +854,139 @@ TEST(IdTokens, WhatCannotBe) {
   auto i = apple_id_tokens("x");
   i.keys_url = "http://example.com/keys";
   EXPECT_FALSE(IdTokens::create(i));
+}
+
+// ─── Without memory ──────────────────────────────────────────────────────────
+
+/// The first allocation of `once` fails, then the second and so on, in all threads: those of the servers too. It may say no or
+/// throw, but not when there was enough. `after` has to work each time.
+template <typename Once, typename After>
+void at_every_place(Once once, After after) {
+  set_unhandled_exception_handler([](const std::exception_ptr & /*e*/) {}); // they are expected, and would fill the screen
+  long which = 0;
+  for (; which < 3000; ++which) {
+    bool ok = false;
+    arm(which);
+    try {
+      ok = once();
+    } catch (const std::bad_alloc &) { // that is what it is for
+    } catch (const std::system_error &) {
+    }
+    g_is_armed = false;
+    const bool was_hit = g_made > which;
+    if (!was_hit) {
+      EXPECT_TRUE(ok) << "with all the memory there is";
+    }
+    EXPECT_TRUE(after()) << "after allocation " << which << " has failed";
+    if (!was_hit || testing::Test::HasFailure()) break;
+  }
+  set_unhandled_exception_handler(nullptr);
+  EXPECT_GT(which, 5);
+  EXPECT_LT(which, 3000);
+  std::printf("  %ld places\n", which);
+}
+/// Many things one after the other on the same reactor, whose thread keeps its client for the provider.
+class OneThread {
+public:
+  OneThread() : d_(1, kind()), thread_([this] { d_.run(); }) {}
+  OneThread(const OneThread &) = delete;
+  OneThread &operator=(const OneThread &) = delete;
+  ~OneThread() {
+    d_.stop();
+    thread_.join();
+  }
+  /// What `f` gives, or false if it throws.
+  bool run(std::function<Task<bool>()> f) {
+    std::promise<bool> done; // before anything can fail
+    auto result = done.get_future();
+    const bool armed = g_is_armed.exchange(false);
+    d_.spawn([](std::function<Task<bool>()> *g, std::promise<bool> *p, bool arm) -> Task<void> {
+      bool ok = false;
+      g_is_armed = arm;
+      try {
+        ok = co_await (*g)();
+      } catch (const std::bad_alloc &) {
+      } catch (const std::system_error &) {
+      }
+      g_is_armed = false;
+      p->set_value(ok);
+    }(&f, &done, armed));
+    if (result.wait_for(30s) != std::future_status::ready) {
+      ADD_FAILURE() << "hangs after allocation " << g_fails << " has failed";
+      std::_Exit(3);
+    }
+    return result.get();
+  }
+
+private:
+  Dispatcher d_;
+  std::thread thread_;
+};
+
+TEST(NoMemory, Tokens) {
+  auto t = Tokens::create(kSecret, {.issuer = "me", .audience = "you"});
+  ASSERT_TRUE(t);
+  const Claims c{.sub = "a user whose name is long enough to need memory", .provider = "a provider with a long name", .email = "somebody@example.com"};
+  const std::string good = t->issue(c);
+  at_every_place(
+      [&] {
+        const auto made = Tokens::create(kSecret, {.issuer = "me", .audience = "you"});
+        const auto read = made->check(made->issue(c));
+        EXPECT_TRUE(!read || read->sub == c.sub);
+        const auto claims = t->verify(good); // noexcept
+        EXPECT_TRUE(!claims || (claims->subject == c.sub && claims->custom.size() == 3));
+        return read && claims;
+      },
+      [&] { return t->verify(good).has_value() && !t->verify(good + "x"); });
+}
+
+TEST(NoMemory, ALogin) {
+  Provider p;
+  Shop shop(p);
+  OneThread browser;
+  const auto once = [&]() -> Task<bool> {
+    auto first = fetch(shop.server.base + "/auth/login");
+    first.max_redirects(0).timeout(5s);
+    const auto out = co_await first.send();
+    if (!out || out->status() != 303) co_return false;
+    const std::string cookie(out->header("Set-Cookie"));
+    auto second = fetch(shop.server.base + "/auth/callback?code=c&state=" + url_encode(field(out->header("Location"), "state")));
+    second.header("Cookie", cookie.substr(0, cookie.find(';'))).max_redirects(0).timeout(5s);
+    const auto back = co_await second.send();
+    if (!back || back->status() != 200) co_return false;
+    EXPECT_EQ(back->body(), "g-1"); // nobody else
+    co_return true;
+  };
+  at_every_place([&] { return browser.run(once); }, [&] { return browser.run(once); });
+}
+
+TEST_F(IdTokensTest, WithoutMemory) {
+  ASSERT_TRUE(tokens);
+  const std::string good = key.sign(payload());
+  const Key stranger("k1");
+  const std::string bad = stranger.sign(payload());
+  OneThread there;
+  std::optional<IdTokens> fresh;
+  at_every_place(
+      [&] {
+        return there.run([&]() -> Task<bool> {
+          auto made = IdTokens::create({.name = "fake", .issuers = {"https://idp.example"}, .keys_url = p.server.base + "/keys", .audiences = {"app"}});
+          if (!made) co_return false;
+          fresh.emplace(std::move(*made));
+          const auto who = co_await fresh->check(good, "");
+          if (who) {
+            EXPECT_EQ(who->provider_id, "u1");
+          }
+          EXPECT_FALSE(co_await fresh->check(bad, ""));
+          co_return who.has_value();
+        });
+      },
+      [&] {
+        return !fresh || there.run([&]() -> Task<bool> { 
+          if (!co_await fresh->check(good, "")) co_return false;
+          co_return !(co_await fresh->check(bad, "")).has_value();
+        });
+      });
 }
 
 } // namespace

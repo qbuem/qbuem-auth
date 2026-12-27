@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(qbuem-auth
-    VERSION 2.0.0
+    VERSION 2.0.1
     LANGUAGES CXX
     DESCRIPTION "Logins and tokens for qbuem-stack"
     HOMEPAGE_URL "https://github.com/qbuem/qbuem-auth")

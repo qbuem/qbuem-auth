@@ -52,9 +52,10 @@ public:
     std::erase_if(all, [](const Known &k) { return k.of.expired(); });
     auto it = std::ranges::find_if(all, [&](const Known &k) { return k.of.lock() == self; });
     if (it == all.end()) {
-      all.push_back({self, FetchClient({.timeout = self->timeout_, .max_redirects = 0, .max_body = size_t{1024} * 1024})});
+      Known one{self, FetchClient({.timeout = self->timeout_, .max_redirects = 0, .max_body = size_t{1024} * 1024})};
+      one.client.set_tls(tls_connector(self->tls_)); // before it is kept: if this throws, there must not be one without
+      all.push_back(std::move(one));
       it = all.end() - 1;
-      it->client.set_tls(tls_connector(self->tls_));
     }
     auto r = it->client.request(url);
     r.header("Accept", "application/json").header("User-Agent", "qbuem-auth");
