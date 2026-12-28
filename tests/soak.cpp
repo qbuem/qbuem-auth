@@ -191,7 +191,8 @@ public:
     app_.set_signal_handling(false);
     routes(app_);
     thread_ = std::thread([this, port] {
-      if (!app_.listen(port)) wrong("no server");
+      const auto r = app_.listen(port);
+      if (!r && r.error() != std::errc::not_enough_memory) wrong("no server: " + r.error().message()); // then once more, see below
     });
     for (const auto end = Clock::now() + 10s; app_.port() == 0 && Clock::now() < end;) std::this_thread::sleep_for(1ms);
   }
