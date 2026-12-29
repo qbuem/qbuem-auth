@@ -1,6 +1,6 @@
 # Changes
 
-## 2.1.0 (not released)
+## 2.1.0
 
 Needs qbuem-stack 4.2, for what happens there when there is no memory.
 
