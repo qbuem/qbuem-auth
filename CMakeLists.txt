@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(qbuem-auth
-    VERSION 2.0.0
+    VERSION 2.1.0
     LANGUAGES CXX
     DESCRIPTION "Logins and tokens for qbuem-stack"
     HOMEPAGE_URL "https://github.com/qbuem/qbuem-auth")
@@ -34,7 +34,7 @@ option(QBUEM_AUTH_BUILD_BENCH "Build the benchmarks"     ${QBUEM_AUTH_TOP_LEVEL}
 option(QBUEM_AUTH_INSTALL     "Generate install rules"   ${QBUEM_AUTH_TOP_LEVEL})
 option(QBUEM_AUTH_WERROR      "Treat warnings as errors" OFF)
 set(QBUEM_AUTH_SANITIZE "" CACHE STRING "Sanitizers for everything: asan (with UBSan) | tsan")
-set(QBUEM_AUTH_STACK_TAG "v4.0.0" CACHE STRING "qbuem-stack, if it is neither part of the project nor installed")
+set(QBUEM_AUTH_STACK_TAG "v4.2.0" CACHE STRING "qbuem-stack, if it is neither part of the project nor installed")
 
 if(QBUEM_AUTH_SANITIZE STREQUAL "asan")
     add_compile_options(-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1)
@@ -50,7 +50,7 @@ endif()
 # Part of the project already, installed, or fetched. -DFETCHCONTENT_SOURCE_DIR_QBUEM_STACK=<dir>
 # takes one from the disk.
 if(NOT TARGET qbuem-stack::http AND NOT FETCHCONTENT_SOURCE_DIR_QBUEM_STACK)
-    find_package(qbuem-stack 4 QUIET)
+    find_package(qbuem-stack 4.2 QUIET)
 endif()
 if(NOT TARGET qbuem-stack::http)
     FetchContent_Declare(qbuem_stack

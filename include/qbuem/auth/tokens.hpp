@@ -146,7 +146,21 @@ public:
   [[nodiscard]] std::optional<Claims> check_refresh(std::string_view token) const { return read(token, "refresh"); }
 
   /** @brief For `middleware::bearer_auth()`: `X-Auth-Sub`, `X-Auth-provider`, `X-Auth-email`, `X-Auth-name`, `X-Auth-jti`. */
+  /// Without memory it is nobody's token: if in doubt, no.
   std::optional<middleware::TokenClaims> verify(std::string_view token) noexcept override {
+    try {
+      return claims_of(token);
+    } catch (const std::bad_alloc &) {
+      return std::nullopt;
+    }
+  }
+
+  [[nodiscard]] std::chrono::seconds access_lifetime() const noexcept { return options_.access_lifetime; }
+
+private:
+  Tokens() = default;
+
+  [[nodiscard]] std::optional<middleware::TokenClaims> claims_of(std::string_view token) const {
     auto c = check(token);
     if (!c) return std::nullopt;
     middleware::TokenClaims to;
@@ -163,11 +177,6 @@ public:
     add("jti", c->id);
     return to;
   }
-
-  [[nodiscard]] std::chrono::seconds access_lifetime() const noexcept { return options_.access_lifetime; }
-
-private:
-  Tokens() = default;
 
   [[nodiscard]] std::string make(const Claims &c, std::string_view type, std::chrono::seconds lifetime) const {
     const int64_t now = detail::now_in_seconds();

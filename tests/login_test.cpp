@@ -5,10 +5,12 @@
 #include <qbuem/auth/tokens.hpp>
 
 #include "detail/readers.hpp"
+#include "no_memory.hpp"
 
 #include <qbuem/core/awaiters.hpp>
 #include <qbuem/core/dispatcher.hpp>
 #include <qbuem/http/fetch.hpp>
+#include <qbuem/net/tcp_listener.hpp>
 #include <qbuem/qbuem_stack.hpp>
 #include <qbuem/url.hpp>
 
@@ -61,10 +63,10 @@ public:
     app.stop(); // waits for handlers that are slow
     thread_.join();
   }
-  void start() {
-    thread_ = std::thread([this] { EXPECT_TRUE(app.listen(0)); });
+  void start(bool six = false) {
+    thread_ = std::thread([this, six] { EXPECT_TRUE(app.listen(0, six)); });
     while (app.port() == 0) std::this_thread::sleep_for(1ms);
-    base = "http://127.0.0.1:" + std::to_string(app.port());
+    base = (six ? "http://[::1]:" : "http://127.0.0.1:") + std::to_string(app.port());
   }
   App app;
   std::string base;
@@ -81,13 +83,13 @@ public:
     std::string body;
     std::string location;
   };
-  Provider() {
+  explicit Provider(bool six = false) {
     const auto handler = [this](const Request &q, Response &r) -> Task<void> { return answer(this, q, r); };
     for (const char *path : {"/token", "/user", "/emails", "/keys", "/elsewhere"}) {
       server.app.get(path, handler);
       server.app.post(path, handler);
     }
-    server.start();
+    server.start(six);
     set("/token", {.body = R"({"access_token":"the-token","token_type":"Bearer","expires_in":3600,"scope":"email"})", .location = {}});
     set("/user", {.body = R"({"sub":"g-1","email":"ada@example.com","email_verified":true,"name":"\uc5d0\uc774\ub2e4 \"A\"","picture":"https://x/y"})", .location = {}});
   }
@@ -201,7 +203,7 @@ std::string field(std::string_view text, std::string_view name) {
 /// A server whose users can log in with the provider.
 class Shop {
 public:
-  explicit Shop(Provider &p, oauth::Provider kind = {}, oauth::LoginOptions options = {}, std::string secret = kSecret) {
+  explicit Shop(Provider &p, oauth::Provider kind = {}, oauth::LoginOptions options = {}, std::string secret = kSecret, bool six = false) {
     if (kind.name.empty()) kind = oauth::oidc("fake", "", "", "");
     kind.authorize_url = p.server.base + "/authorize";
     kind.token_url = p.server.base + "/token";
@@ -214,7 +216,7 @@ public:
       std::_Exit(3);
     }
     made->mount(server.app, "/auth", [this](Result<oauth::LoggedIn> who, const Request &, Response &res) -> Task<void> { return then(this, std::move(who), res); });
-    server.start();
+    server.start(six);
   }
   Shop(const Shop &) = delete;
   Shop &operator=(const Shop &) = delete;
@@ -294,6 +296,17 @@ TEST(Login, FromTheBeginningToTheEnd) {
   const auto hash = crypto::sha256(std::string_view(verifier));
   EXPECT_EQ(field(shop.sent_to, "code_challenge"), crypto::base64url_encode(std::span<const uint8_t>(hash), false));
   EXPECT_EQ(field(shop.sent_to, "code_challenge_method"), "S256");
+}
+
+bool has_ipv6() { return TcpListener::bind(*SocketAddr::from_ipv6("::1", 0)).has_value(); }
+
+TEST(Login, OverIpv6) {
+  if (!has_ipv6()) GTEST_SKIP() << "no IPv6 here";
+  Provider p(true);
+  Shop shop(p, {}, {}, kSecret, true);
+  Browser b;
+  EXPECT_EQ(shop.log_in(b).status, 200) << shop.error().message() << shop.said();
+  EXPECT_EQ(shop.who().user.provider_id, "g-1");
 }
 
 TEST(Login, OnlyTheBrowserThatHasBegun) {
@@ -641,13 +654,16 @@ TEST(Session, FromLoginToLogout) {
   EXPECT_TRUE(b.cookies.empty());
 }
 
-TEST(Session, NotForOtherSites) {
+class SessionAt : public testing::TestWithParam<bool> {}; // IPv6?
+INSTANTIATE_TEST_SUITE_P(Kinds, SessionAt, testing::Bool());
+TEST_P(SessionAt, NotForOtherSites) {
+  if (GetParam() && !has_ipv6()) GTEST_SKIP() << "no IPv6 here";
   const auto tokens = std::make_shared<Tokens>(Tokens::create(kSecret).value());
   Server s;
   s.app.use(session_auth(tokens));
   s.app.post("/pay", [](const Request &, Response &res) { res.body("paid"); });
   s.app.get("/see", [](const Request &, Response &res) { res.body("seen"); });
-  s.start();
+  s.start(GetParam());
   const std::string token = tokens->issue({.sub = "42", .provider = {}, .email = {}, .name = {}, .id = {}});
   const auto status = [&](Method m, std::vector<std::pair<std::string, std::string>> fields, bool has_cookie = true) {
     return wait_for<int>([&]() -> Task<int> {
@@ -667,6 +683,11 @@ TEST(Session, NotForOtherSites) {
   EXPECT_EQ(status(Method::Post, {{"Origin", "https://evil.example"}}), 403);
   EXPECT_EQ(status(Method::Post, {{"Origin", "null"}}), 403);
   EXPECT_EQ(status(Method::Get, {{"Sec-Fetch-Site", "cross-site"}}), 200);
+  // A WebSocket begins with a GET, and can do everything afterwards.
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "websocket"}, {"Sec-Fetch-Site", "same-origin"}, {"Origin", here}}), 200);
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "websocket"}, {"Origin", here}}), 200);
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "WebSocket"}, {"Sec-Fetch-Site", "same-site"}}), 403);
+  EXPECT_EQ(status(Method::Get, {{"Upgrade", "websocket"}, {"Origin", "https://evil.example"}}), 403);
   EXPECT_EQ(status(Method::Post, {{"Sec-Fetch-Site", "cross-site"}}, false), 200); // no browser sends this by itself
 }
 
@@ -853,6 +874,141 @@ TEST(IdTokens, WhatCannotBe) {
   auto i = apple_id_tokens("x");
   i.keys_url = "http://example.com/keys";
   EXPECT_FALSE(IdTokens::create(i));
+}
+
+// ─── Without memory ──────────────────────────────────────────────────────────
+
+/// The first allocation of `once` fails, then the second and so on, in all threads: those of the servers too. It may say no or
+/// throw, but not when there was enough. `after` has to work each time.
+template <typename Once, typename After>
+void at_every_place(Once once, After after) {
+  set_unhandled_exception_handler([](const std::exception_ptr & /*e*/) {}); // they are expected, and would fill the screen
+  long which = 0;
+  for (; which < 3000; ++which) {
+    bool ok = false;
+    arm(which);
+    try {
+      ok = once();
+    } catch (const std::bad_alloc &) { // that is what it is for
+    } catch (const std::system_error &) {
+    }
+    g_is_armed = false;
+    const bool was_hit = g_made > which;
+    if (!was_hit) {
+      EXPECT_TRUE(ok) << "with all the memory there is";
+    }
+    EXPECT_TRUE(after()) << "after allocation " << which << " has failed";
+    if (!was_hit || testing::Test::HasFailure()) break;
+  }
+  set_unhandled_exception_handler(nullptr);
+  EXPECT_GT(which, 5);
+  EXPECT_LT(which, 3000);
+  std::printf("  %ld places\n", which);
+}
+/// Many things one after the other on the same reactor, whose thread keeps its client for the provider.
+class OneThread {
+public:
+  OneThread() : d_(1, kind()), thread_([this] { d_.run(); }) {
+    (void)run([]() -> Task<bool> { co_return true; }); // it has begun: run() may throw if there is no memory to begin
+  }
+  OneThread(const OneThread &) = delete;
+  OneThread &operator=(const OneThread &) = delete;
+  ~OneThread() {
+    d_.stop();
+    thread_.join();
+  }
+  /// What `f` gives, or false if it throws.
+  bool run(std::function<Task<bool>()> f) {
+    std::promise<bool> done; // before anything can fail
+    auto result = done.get_future();
+    const bool armed = g_is_armed.exchange(false);
+    d_.spawn([](std::function<Task<bool>()> *g, std::promise<bool> *p, bool arm) -> Task<void> {
+      bool ok = false;
+      g_is_armed = arm;
+      try {
+        ok = co_await (*g)();
+      } catch (const std::bad_alloc &) {
+      } catch (const std::system_error &) {
+      }
+      g_is_armed = false;
+      p->set_value(ok);
+    }(&f, &done, armed));
+    if (result.wait_for(30s) != std::future_status::ready) {
+      ADD_FAILURE() << "hangs after allocation " << g_fails << " has failed";
+      std::_Exit(3);
+    }
+    return result.get();
+  }
+
+private:
+  Dispatcher d_;
+  std::thread thread_;
+};
+
+TEST(NoMemory, Tokens) {
+  auto t = Tokens::create(kSecret, {.issuer = "me", .audience = "you"});
+  ASSERT_TRUE(t);
+  const Claims c{.sub = "a user whose name is long enough to need memory", .provider = "a provider with a long name", .email = "somebody@example.com"};
+  const std::string good = t->issue(c);
+  at_every_place(
+      [&] {
+        const auto made = Tokens::create(kSecret, {.issuer = "me", .audience = "you"});
+        const auto read = made->check(made->issue(c));
+        EXPECT_TRUE(!read || read->sub == c.sub);
+        const auto claims = t->verify(good); // noexcept
+        EXPECT_TRUE(!claims || (claims->subject == c.sub && claims->custom.size() == 3));
+        return read && claims;
+      },
+      [&] { return t->verify(good).has_value() && !t->verify(good + "x"); });
+}
+
+TEST(NoMemory, ALogin) {
+  Provider p;
+  Shop shop(p);
+  OneThread browser;
+  const auto once = [&]() -> Task<bool> {
+    auto first = fetch(shop.server.base + "/auth/login");
+    first.max_redirects(0).timeout(5s);
+    const auto out = co_await first.send();
+    if (!out || out->status() != 303) co_return false;
+    const std::string cookie(out->header("Set-Cookie"));
+    auto second = fetch(shop.server.base + "/auth/callback?code=c&state=" + url_encode(field(out->header("Location"), "state")));
+    second.header("Cookie", cookie.substr(0, cookie.find(';'))).max_redirects(0).timeout(5s);
+    const auto back = co_await second.send();
+    if (!back || back->status() != 200) co_return false;
+    EXPECT_EQ(back->body(), "g-1"); // nobody else
+    co_return true;
+  };
+  at_every_place([&] { return browser.run(once); }, [&] { return browser.run(once); });
+}
+
+TEST_F(IdTokensTest, WithoutMemory) {
+  ASSERT_TRUE(tokens);
+  const std::string good = key.sign(payload());
+  const Key stranger("k1");
+  const std::string bad = stranger.sign(payload());
+  OneThread there;
+  std::optional<IdTokens> fresh;
+  at_every_place(
+      [&] {
+        return there.run([&]() -> Task<bool> {
+          auto made = IdTokens::create({.name = "fake", .issuers = {"https://idp.example"}, .keys_url = p.server.base + "/keys", .audiences = {"app"}});
+          if (!made) co_return false;
+          fresh.emplace(std::move(*made));
+          const auto who = co_await fresh->check(good, "");
+          if (who) {
+            EXPECT_EQ(who->provider_id, "u1");
+          }
+          EXPECT_FALSE(co_await fresh->check(bad, ""));
+          co_return who.has_value();
+        });
+      },
+      [&] {
+        return !fresh || there.run([&]() -> Task<bool> { 
+          if (!co_await fresh->check(good, "")) co_return false;
+          co_return !(co_await fresh->check(bad, "")).has_value();
+        });
+      });
 }
 
 } // namespace

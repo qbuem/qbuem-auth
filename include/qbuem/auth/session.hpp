@@ -48,7 +48,9 @@ inline CookieOptions session_attributes(const SessionOptions &o, int64_t max_age
 
 /// Whether another site has made the browser send this. It would send the cookie as well.
 inline bool is_from_elsewhere(const Request &req) {
-  if (req.method() == Method::Get || req.method() == Method::Head || req.method() == Method::Options) return false;
+  // A WebSocket begins with a GET. What comes through it afterwards may change anything, and its page can read the answers.
+  const bool only_reads = req.method() == Method::Get || req.method() == Method::Head || req.method() == Method::Options;
+  if (only_reads && !header_has_token(req.header("Upgrade"), "websocket")) return false;
   if (const auto site = req.header("Sec-Fetch-Site"); !site.empty()) return site != "same-origin" && site != "none";
   // Browsers from before 2023. All of them send Origin with what is not a GET.
   const auto origin = req.header("Origin");
@@ -73,8 +75,8 @@ inline void end_session(Response &res, const SessionOptions &options = {}) {
  *
  * Others get 401. The claims are attributes of the request, as with `middleware::bearer_auth()`.
  *
- * What changes something (all but GET, HEAD and OPTIONS) gets 403 if it has a session, but comes from another site
- * (CSRF). So do not change anything with a GET. Between subdomains as well: `a.example.com` cannot
+ * What changes something (all but GET, HEAD and OPTIONS), and what opens a WebSocket, gets 403 if it has a session, but
+ * comes from another site (CSRF). So do not change anything with a GET. Between subdomains as well: `a.example.com` cannot
  * send to `b.example.com` with the session. Behind a proxy, `Host` has to be the one that the browser has sent.
  */
 [[nodiscard]] inline Middleware session_auth(std::shared_ptr<Tokens> tokens, const SessionOptions &options = {}) {

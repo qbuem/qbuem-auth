@@ -108,10 +108,12 @@ Task<Result<UserInfo>> IdTokens::check(std::string token, std::string nonce) con
       // The old ones are good for a while if the provider cannot be reached.
       if (!s->has_keys) co_return fail(s->failure, s->issuer.keys_url + ": " + s->failure.message());
     } else {
+      std::vector<std::string> names;
+      names.reserve(keys.size());
+      for (const auto &k : keys) names.push_back(k.kid);
       s->verifier.set_keys(keys);
       const std::scoped_lock lock(s->mutex);
-      s->names.clear();
-      for (const auto &k : keys) s->names.push_back(k.kid);
+      s->names = std::move(names);
       s->has_keys = true;
       s->got_at = Clock::now();
     }

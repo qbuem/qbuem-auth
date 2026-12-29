@@ -1,5 +1,15 @@
 # Changes
 
+## 2.1.0
+
+Needs qbuem-stack 4.2, for what happens there when there is no memory.
+
+- Fixed: `TlsTransport` could not check the certificate of an IPv6 address with a zone, such as `fe80::1%en0`. The tests log in over IPv6 too.
+- **Security**: `session_auth()` lets nobody open a WebSocket with the session from another site. It begins with a GET, which was not looked at. `SameSite=Lax` keeps
+  other domains away, but not another subdomain of yours.
+- `Tokens::verify()` ended the program if there was no memory. Now it says that the token is not valid.
+- If memory ran out while the first request of a thread to a provider was made, all later ones of that thread failed: it kept a client without TLS.
+
 ## 2.0.0
 
 Needs qbuem-stack 4. Everything is new, in the namespace `qbuem::auth`.
